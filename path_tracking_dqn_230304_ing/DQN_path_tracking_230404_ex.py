@@ -1,0 +1,339 @@
+# -*- coding: utf-8 -*-
+"""
+Created on Wed Apr  5 08:20:09 2023
+
+@author: tmdrj
+"""
+
+
+# -*- coding: utf-8 -*-
+ 
+
+import numpy as np
+import random
+import matplotlib.pyplot as plt
+import tensorflow as tf
+from tensorflow.keras.models import Sequential
+from tensorflow.keras.models import load_model
+from tensorflow.keras.layers import Dense
+from tensorflow.keras.optimizers import Adam
+from collections import deque
+import math
+import sys
+import pandas as pd
+import pathlib
+import os
+sys.path.append(str(pathlib.Path(__file__).parent.parent.parent))
+import cubic_spline_planner
+model=load_model("C:/Users/tmdrj/aipSources/four_wheel_save_data/tracking_DQN_fourwheel_230418_last_try_ep_1400_1600.h5")
+
+# -*- coding: utf-8 -*-
+
+
+# True False
+show_animation = True
+save_image = True
+# 하이퍼 매개변수 설정
+rho = 0.99  # 학습률
+lamda = 0.99  # 할인율
+eps = 0.1
+eps_decay = 0.999
+batch_siz = 128
+n_episode = 200
+dt = 0.1
+Vel = 50/3.6  # m/s
+
+max_steer = np.radians(20)  # [rad] max steering angle / 25
+
+# model parameters
+WB = 3.0  # [m] wheel base of vehicle / 3.0
+WR = 0.64  # [m] wheel radius / 0.64
+FrontWD = 1.5  # [m] front Wheel Dist / 1.5
+RearWD = 1.5  # [m] rear Wheel Dist / 1.5
+noise_Var = 0
+radi = 3
+
+rList = []
+NUM = []
+
+
+class States:
+
+    def __init__(self):
+        self.x = []
+        self.y = []
+
+    def append(self, state):
+        self.x.append(state[0])
+        self.y.append(state[1])
+
+
+class State_fourwheel:
+
+    def __init__(self, x=0.0, y=0.0, yaw=0.0, r=0.0, vx=0, vy=0, noiseVar=0.0, ws=0, sa=0, phi=0, vWheel=0, delta_stack=0):
+        self.x = x
+        self.y = y
+        self.yaw = yaw
+        self.vWheel = vWheel
+        self.delta_stack = delta_stack
+        self.r = r
+        self.vx = vx
+        self.vy = vy
+
+        self.noiseVar = noiseVar
+
+        self.ws = ws
+        self.sa = sa
+        self.phi = phi
+
+    def update(self, delta_in):
+        
+        
+        #self.delta_stack+=delta_in
+        #self.delta_stack = np.clip(delta_in, -max_steer, max_steer)
+        self.x += self.vx * np.cos(self.yaw)
+        self.y += self.vx * np.sin(self.yaw)
+
+        # inverse
+        self.phi = math.atan2(np.tan(delta_in)*Vel/WB*(FrontWD+RearWD), Vel)
+        self.vWheel = Vel/np.cos(self.phi)
+        self.ws = np.array([self.vWheel/WR, self.vWheel/WR])  # wheel speeds
+        self.sa = np.array([self.phi, -self.phi])  # steer angle
+
+        # noise
+        self.error = np.random.normal(loc=0, scale=math.sqrt(self.noiseVar))
+
+        # forward
+        self.vx = 0.5*WR*(self.ws[0]*np.cos(self.sa[0])+self.ws[1]*np.cos(self.sa[1]))*dt + self.error * dt
+        self.w = (self.ws[0]*np.sin(self.sa[0])-self.ws[1] *np.sin(self.sa[1]))*WR/(FrontWD+RearWD)*dt + self.error * dt
+        self.yaw += self.w
+        self.yaw = normalize_angle_st(self.yaw)
+
+
+def normalize_angle_st(angle):
+    """
+    Normalize an angle to [-pi, pi].
+    :param angle: (float)
+    :return: (float) Angle in radian in [-pi, pi]
+    """
+    while angle > np.pi:
+        angle -= 2.0*np.pi
+
+    while angle < -np.pi:
+        angle += 2.0*np.pi
+
+    return angle
+
+
+# =====================path===========================================
+ax = [0.0, 20.0, 50.0, 80.0, 100.0]
+ay = [3.0, 10.0, -30.0, 40.0, -30.0]
+
+cx, cy, cyaw, = cubic_spline_planner.calc_spline_course(ax, ay, ds=0.1)
+timestep = 200
+# =====================path===========================================
+
+Delta = []
+for delt in range(81):
+    Delta.append(np.radians(0.5*delt-20))
+    
+act_len = len(Delta)  # act 개수 = 81
+
+
+# find inside points
+def get_points_inside(path_x, path_y, center_x, center_y, radius):
+    points_inside_x = [x for x, y in zip(path_x, path_y) if math.sqrt((x - center_x)**2 + (y - center_y)**2) < radius]
+    points_inside_y = [y for x, y in zip(path_x, path_y) if math.sqrt((x - center_x)**2 + (y - center_y)**2) < radius]
+    return points_inside_x, points_inside_y
+
+
+def tran_diff_dis(n_state):
+    rx = [n_state[0] - icx for icx in cx]
+    ry = [n_state[1] - icy for icy in cy]
+    d = np.hypot(rx, ry)
+    ind = np.argmin(d)
+    reward = -d[ind]
+    n_state_diff = [rx[ind], ry[ind], n_state[2]]
+    return n_state_diff, reward
+
+
+def car_arr_dis(n_state):
+    rx = [n_state[0]-cx[-1]]
+    ry = [n_state[1]-cy[-1]]
+    arr_dis = np.hypot(rx, ry)
+
+    return arr_dis
+
+
+def tran_diff(n_state):  # agent의 위치 좌표를 경로와 agent의 거리차로 변환.
+
+    points_inside_x, points_inside_y = get_points_inside(cx, cy, n_state[0], n_state[1], radi)
+    dx = [n_state[0] - icx for icx in points_inside_x]
+    dy = [n_state[1] - icy for icy in points_inside_y]
+    distance_group = np.hypot(dx, dy)
+
+    # 레이더 안에 점이 없을 경우 -> 가장 가까운 점까지의 차를 state로 지정.
+    if len(distance_group) == 0:
+        rx = [n_state[0] - icx for icx in cx]
+        ry = [n_state[1] - icy for icy in cy]
+        d = np.hypot(rx, ry)
+        ind = np.argmin(d)
+        reward=-2*radi
+        n_state_diff=[rx[ind], ry[ind], n_state[2]]
+    else:
+        ind = np.argmin(distance_group)
+        reward = -distance_group[ind]
+        n_state_diff = [dx[ind], dy[ind], n_state[2]]
+
+    return n_state_diff, reward
+
+
+def RL_step(action, index):
+
+    # 취할 수 있는 행동 리스트
+    actions = [Delta[i] for i in range(act_len)]
+
+    # 다음 상태 계산
+    delta = actions[action]
+
+    state_dqn.update(delta)
+    new_state = [state_dqn.x, state_dqn.y, state_dqn.yaw]
+    n_state_diff, reward = tran_diff(new_state)
+
+    # 종료 여부 계산
+    done = (index == timestep-1) or car_arr_dis(new_state) <= 1.0
+
+    return new_state, n_state_diff, reward, done
+
+
+# 신경망을 설계해주는 함수
+def deep_network():
+
+    mlp = Sequential()
+    mlp.add(Dense(64, input_dim=3, activation='relu'))
+    mlp.add(Dense(128, activation='relu'))
+    mlp.add(Dense(128, activation='relu'))
+    mlp.add(Dense(act_len, activation='linear'))
+    mlp.compile(loss='mse', optimizer='Adam')
+    return mlp
+
+
+# DON
+def model_learning():
+    # Sample minibatch from replay memory
+    mini_batch = np.asarray(random.sample(D, batch_siz), dtype=object)
+
+    state_diff = np.asarray([mini_batch[i, 0] for i in range(batch_siz)])
+    action = mini_batch[:, 1]
+    reward = mini_batch[:, 2]
+    state1_diff = np.asarray([mini_batch[i, 3] for i in range(batch_siz)])
+    done = mini_batch[:, 4]
+
+    target = model.predict(state_diff)
+    target1 = model_target.predict(state1_diff)
+
+    for i in range(batch_siz):
+        if done[i]:
+            target[i][action[i]] = reward[i]
+        else:
+            target[i][action[i]]+=rho*((reward[i]+lamda*np.amax(target1[i]))-target[i][action[i]])
+
+    model.fit(state_diff, target, batch_size=batch_siz, epochs=1, verbose=0)
+
+
+model_target=deep_network()
+
+
+# target network 새로 생성 해야 함.
+D = deque(maxlen=3000)  # 리플레이 메모리 초기화
+scores = []
+State = States()
+
+# four wheel model
+state_dqn = State_fourwheel(x=0.0, y=3.0, yaw=0.0, r=0.0, vx=0, vy=0,noiseVar=noise_Var, ws=0, sa=0, phi=0, vWheel=0, delta_stack=0)
+
+
+for i in range(1600,1600+n_episode):
+    time_step=0
+    # Initialize environment
+    state_dqn = State_fourwheel(x=0.0, y=3.0, yaw=0.0, r=0.0, vx=0, vy=0, noiseVar=noise_Var, ws=0, sa=0, phi=0, vWheel=0, delta_stack=0)
+    state = [state_dqn.x, state_dqn.y, state_dqn.yaw]  # start state
+    state_diff = [0, 0, 0]
+    total_reward = 0
+    State.x = []
+    State.y = []
+    k = 0
+    NUM.append(i+1)
+    done = False
+    # target_net_update
+    model_target.set_weights(model.get_weights())
+    for e in range(timestep):  # time step
+        q = model.predict(np.reshape(state_diff, [1, 3]))  # 신경망이 예측한 행동
+        a = np.argmax(q[0])
+        new_state, new_state_diff, re, done = RL_step(a, e)
+        # store the sample in replay memory
+        D.append((state_diff, a, re, new_state_diff, done))
+        if len(D) > batch_siz:
+
+            model_learning()
+
+        state_diff = new_state_diff
+        state = new_state
+        total_reward += re
+        time_step+=1
+        if done == True:
+            print(i, "번째 에피소드의 점수:", total_reward)
+            scores.append(total_reward)
+            break
+
+# ============================================================================
+        State.append(state)
+    if show_animation == True:
+                plt.cla()
+                plt.plot(cx, cy, "k", label="course")
+                plt.plot(State.x, State.y, "-b", label="trajectory_st")
+                #plt.plot(tx[e], ty[e], "xg", label="target_st")
+                plt.axis("equal")
+                plt.grid(True)
+                plt.xlabel('X-coordinate')
+                plt.ylabel('Y-coordinate')
+                filename = 'episode_graph_{}.png'.format(str(i))
+                if save_image == True:
+                    # 저장 경로 설정
+                    save_dir = r'C:\Users\tmdrj\aipSources\tracking_DQN_image_fourwheel\230418_last_try'
+        
+                    # 경로가 존재하지 않는 경우 경로 생성
+                    if not os.path.exists(save_dir):
+                        os.makedirs(save_dir)
+        
+                    # 그래프를 파일로 저장
+                    plt.savefig(os.path.join(save_dir, filename))
+        
+                plt.pause(0.00001)
+        # ============================================================================
+    rList.append(total_reward/time_step)
+   # reward save
+if save_image == True:
+    rlist_save = pd.DataFrame([rList])
+
+    # 엑셀 파일  덮어 쓰기_stanley
+    download_path = r'C:\Users\tmdrj\aipSources\tracking_DQN_image_fourwheel\230418_last_try\reward_save'
+
+    # 폴더가 있는지 확인 후 없다면 폴더 생성
+    if os.path.isdir(download_path) == False:
+        os.mkdir(download_path)
+
+    with pd.ExcelWriter('C:/Users/tmdrj/aipSources/tracking_DQN_image_fourwheel/230418_last_try/reward_save/ep_1600_1800.xlsx') as writer:
+        rlist_save.to_excel(writer, sheet_name='reward mean')
+
+
+model.save("C:/Users/tmdrj/aipSources/four_wheel_save_data/tracking_DQN_fourwheel_230418_last_try_ep_1600_1800.h5")
+
+
+plt.plot(NUM, rList)
+plt.title('DQN scores for path_tracking')
+plt.ylabel('total reward')
+plt.xlabel('Episode')
+plt.grid()
+plt.show()
+
